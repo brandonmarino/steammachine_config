@@ -1,10 +1,10 @@
-cat << 'EOF' > ~/build-flash-ps5-fix.sh
+cat << 'EOF' > ~/build-flash-ps5-tweak.sh
 #!/usr/bin/env bash
 set -euo pipefail
 
 PORT="${1:-/dev/ttyACM0}"
 mkdir -p "$HOME/.cache"
-WORK=$(mktemp -d "$HOME/.cache/op_ps5fix.XXXXXX")
+WORK=$(mktemp -d "$HOME/.cache/op_ps5tweak.XXXXXX")
 USED_SUDO=0
 
 PROTO="https://"
@@ -48,28 +48,23 @@ export NRFUTIL_HOME="$WORK/nrf_home"
 mkdir -p "$WORK/bin" "$ARDUINO_DIRECTORIES_DATA" "$ARDUINO_DIRECTORIES_DOWNLOADS" "$NRFUTIL_HOME"
 export PATH="$WORK/bin:$PATH"
 
-echo "==> [1/5] Fetching OpenPuck PR #310 (PCA10059) & patching usb_tx.cpp + mode_ps5.cpp..."
+echo "==> [1/4] Fetching OpenPuck PR #310 & applying TX_RING_N=3 + 2ms poll interval..."
 git clone --depth 1 "${GH_HOST}${SLASH}${REPO_PATH}.git" "$WORK/repo"
 git -C "$WORK/repo" fetch --depth 1 origin pull/310/head:pca10059
 git -C "$WORK/repo" checkout pca10059
 
-# 1. Replace multi-line `#define TX_RING_N \\\n\t4` cleanly with `#define TX_RING_N 2`
 WORK="$WORK" python3 - << 'PATCH'
 import os, pathlib, re
 repo = pathlib.Path(os.environ["WORK"]) / "repo" / "OpenPuck"
 tx_cpp = repo / "usb_tx.cpp"
-tx_src = re.sub(r'#define\s+TX_RING_N\s*\\\s*\n\s*4', '#define TX_RING_N 2', tx_cpp.read_text(), count=1)
-assert '#define TX_RING_N 2' in tx_src, "Failed to patch TX_RING_N"
+tx_src = re.sub(r'#define\s+TX_RING_N\s*\\\s*\n\s*4', '#define TX_RING_N 3', tx_cpp.read_text(), count=1)
+assert '#define TX_RING_N 3' in tx_src
 tx_cpp.write_text(tx_src)
 PATCH
 
-# 2. Match DualSense USB poll interval (4ms = 250Hz) to radio stream rate in mode_ps5.cpp
-sed -i 's/g_ps5\[s\]\.setPollInterval(1);/g_ps5[s].setPollInterval(4);/' "$WORK/repo/OpenPuck/mode_ps5.cpp"
+sed -i 's/g_ps5\[s\]\.setPollInterval(1);/g_ps5[s].setPollInterval(2);/' "$WORK/repo/OpenPuck/mode_ps5.cpp"
 
-grep -n "TX_RING_N" "$WORK/repo/OpenPuck/usb_tx.cpp"
-grep -n "setPollInterval" "$WORK/repo/OpenPuck/mode_ps5.cpp"
-
-echo "==> [2/5] Downloading temporary arduino-cli & nrfutil..."
+echo "==> [2/4] Downloading temporary arduino-cli & nrfutil..."
 ARD_URL=$(curl -fsSL "${API_HOST}${SLASH}${API_PATH}" | grep -oE 'https://[^"]*Linux_64bit\.tar\.gz' | head -n1)
 curl -fsSL "$ARD_URL" | tar -xz -C "$WORK/bin" arduino-cli
 curl -fsSL "${NRF_HOST}${SLASH}${NRF_PATH}${SLASH}${NRF_PKG}" -o "$WORK/nrf.tar.gz"
@@ -80,7 +75,7 @@ chmod +x "$WORK/bin/arduino-cli" "$WORK/bin/nrfutil" "$WORK/bin/adafruit-nrfutil
 nrfutil self-upgrade || true
 nrfutil install nrf5sdk-tools
 
-echo "==> [3/5] Installing Adafruit nRF52 core & compiling patched PCA10059 target..."
+echo "==> [3/4] Installing Adafruit nRF52 core & compiling..."
 arduino-cli core update-index --additional-urls "${ADA_HOST}${SLASH}${ADA_IDX}"
 arduino-cli core install adafruit:nrf52 --additional-urls "${ADA_HOST}${SLASH}${ADA_IDX}"
 
@@ -121,7 +116,7 @@ print(f"0x{fwid:04X}")
 EXTRACT
 )
 
-echo "==> [4/5] Packaging SoftDevice ($SD_ID) + patched OpenPuck & flashing to $PORT..."
+echo "==> [4/4] Packaging SoftDevice ($SD_ID) + OpenPuck & flashing to $PORT..."
 nrfutil nrf5sdk-tools pkg generate \
     --hw-version 52 \
     --sd-req="0x00,${SD_ID}" \
@@ -144,57 +139,8 @@ else
     sudo NRFUTIL_HOME="$NRFUTIL_HOME" "$WORK/bin/nrfutil" nrf5sdk-tools dfu usb-serial -pkg "$WORK/dfu.zip" -p "$PORT"
 fi
 
-sleep 3
-echo "==> [5/5] Activating OpenPuck wireless pairing mode..."
-USED_SUDO=1
-sudo python3 - << 'PYEOF'
-import subprocess, sys, tempfile
-
-with tempfile.TemporaryDirectory() as tmp:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "--root-user-action=ignore", "--target", tmp, "pyusb"])
-    sys.path.insert(0, tmp)
-    import usb.core, usb.util
-
-    dev = usb.core.find(idVendor=0x28DE, idProduct=0x1304) or usb.core.find(idVendor=0x28DE, idProduct=0x1142)
-    if dev is None:
-        sys.exit("OpenPuck (28DE:1304 / 28DE:1142) not found on USB.")
-
-    if dev.is_kernel_driver_active(0):
-        dev.detach_kernel_driver(0)
-    usb.util.claim_interface(dev, 0)
-
-    dev.write(0x01, bytes([0x05, 0x01]), timeout=2000)
-    print("    OpenPuck pairing mode ACTIVE!")
-PYEOF
-
-echo ""
-echo "    1. With your Steam Controller unplugged and OFF, hold LB + A + Steam to turn ON (Slot 2)."
-echo "    2. Wait for the controller chime/solid LED."
-echo "    3. Press ENTER here to switch to Mode 5 (PS5 DualSense)..."
-read -r
-
-sudo python3 - << 'PYEOF'
-import subprocess, sys, tempfile
-
-with tempfile.TemporaryDirectory() as tmp:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "--root-user-action=ignore", "--target", tmp, "pyusb"])
-    sys.path.insert(0, tmp)
-    import usb.core, usb.util
-
-    dev = usb.core.find(idVendor=0x28DE, idProduct=0x1304) or usb.core.find(idVendor=0x28DE, idProduct=0x1142)
-    if dev is None:
-        sys.exit("OpenPuck (28DE:1304 / 28DE:1142) not found on USB.")
-
-    if dev.is_kernel_driver_active(0):
-        dev.detach_kernel_driver(0)
-    usb.util.claim_interface(dev, 0)
-
-    dev.write(0x01, bytes([0x03, 0x05]), timeout=2000)
-    print("    Sent [0x03, 0x05] — dongle rebooting into Mode 5 (PS5 DualSense)...")
-PYEOF
-
 sleep 2
-echo "==> Verifying USB enumeration:"
+echo "==> Done! Verifying USB enumeration:"
 lsusb | grep -iE "054c|sony|28de" || lsusb
 EOF
-chmod +x ~/build-flash-ps5-fix.sh && ~/build-flash-ps5-fix.sh && rm -f ~/build-flash-ps5-fix.sh
+chmod +x ~/build-flash-ps5-tweak.sh && ~/build-flash-ps5-tweak.sh && rm -f ~/build-flash-ps5-tweak.sh
