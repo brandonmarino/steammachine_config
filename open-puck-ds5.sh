@@ -49,54 +49,70 @@ export NRFUTIL_HOME="$WORK/nrf_home"
 mkdir -p "$WORK/bin" "$ARDUINO_DIRECTORIES_DATA" "$ARDUINO_DIRECTORIES_DOWNLOADS" "$NRFUTIL_HOME"
 export PATH="$WORK/bin:$PATH"
 
-echo "==> [1/5] Fetching OpenPuck PR #310 (PCA10059) & patching usb_ps5.cpp..."
+echo "==> [1/5] Fetching OpenPuck PR #310 (PCA10059) & patching Mode 5 retry queue..."
 git clone --depth 1 "${GH_HOST}${SLASH}${REPO_PATH}.git" "$WORK/repo"
 git -C "$WORK/repo" fetch --depth 1 origin pull/310/head:pca10059
 git -C "$WORK/repo" checkout pca10059
 
-# Patch usb_ps5.cpp so state updates latch dirty until tud_hid_report() succeeds & idle rate is capped at 4ms (250Hz)
 WORK="$WORK" python3 - << 'PATCH'
 import os, pathlib, re
 
-ps5_cpp = pathlib.Path(os.environ["WORK"]) / "repo" / "OpenPuck" / "usb_ps5.cpp"
-if not ps5_cpp.exists():
-    # Fallback search if filename differs slightly
-    matches = list((pathlib.Path(os.environ["WORK"]) / "repo" / "OpenPuck").glob("*ps5*.cpp"))
-    assert matches, "Could not find usb_ps5.cpp"
-    ps5_cpp = matches[0]
+op_dir = pathlib.Path(os.environ["WORK"]) / "repo" / "OpenPuck"
+ps5_cpp = op_dir / "usb_ps5.cpp"
+ps5_h = op_dir / "usb_ps5.h"
+ino_file = op_dir / "OpenPuck.ino"
 
-src = ps5_cpp.read_text()
+# 1. Patch usb_ps5.h to declare usb_ps5_task()
+h_src = ps5_h.read_text()
+assert "usb_ps5_send_report" in h_src, "usb_ps5_send_report not found in usb_ps5.h"
+if "usb_ps5_task" not in h_src:
+    h_src = re.sub(
+        r'(void\s+usb_ps5_send_report\s*\([^;]+;\s*)',
+        r'\1void usb_ps5_task(void);\n',
+        h_src,
+        count=1
+    )
+    ps5_h.write_text(h_src)
 
-# 1. Inject persistent dirty flag + rate limiter right before the report send block
-# Ensure every input update sets ps5_dirty = true, and only clear ps5_dirty when tud_hid_report returns true
-helper = '''
-static bool s_ps5_dirty = true;
-static uint32_t s_ps5_last_send_ms = 0;
-'''
-src = helper + src
+# 2. Patch usb_ps5.cpp to latch state in s_last_ps5_state & retry via usb_ps5_task()
+cpp_src = ps5_cpp.read_text()
+m = re.search(
+    r'(void\s+usb_ps5_send_report\s*\(\s*const\s+([A-Za-z0-9_]+)\s*\*\s*([A-Za-z0-9_]+)\s*\)\s*\{\s*\n)(\s*if\s*\(\s*!tud_hid_ready\(\)\s*\)\s*return\s*;\s*\n)',
+    cpp_src
+)
+assert m, "Could not match usb_ps5_send_report signature in usb_ps5.cpp"
+state_type, param_name = m.group(2), m.group(3)
 
-# Mark dirty whenever incoming controller state is updated (any assignment to buttons/axes/hat/touch)
-src = re.sub(
-    r'(void\s+usb_ps5_(?:update|set_state|on_input|task)[^{]*\{)',
-    r'\1\n  s_ps5_dirty = true;',
-    src,
+replacement = (
+    f"static {state_type} s_last_ps5_state;\n"
+    f"static bool s_ps5_pending = false;\n\n"
+    f"{m.group(1)}"
+    f"  s_last_ps5_state = *{param_name};\n"
+    f"  s_ps5_pending = true;\n"
+    f"{m.group(4)}"
+    f"  s_ps5_pending = false;\n"
+)
+cpp_src = cpp_src[:m.start()] + replacement + cpp_src[m.end():]
+cpp_src += (
+    "\nvoid usb_ps5_task(void) {\n"
+    "  if (s_ps5_pending && tud_hid_ready()) {\n"
+    "    usb_ps5_send_report(&s_last_ps5_state);\n"
+    "  }\n"
+    "}\n"
+)
+ps5_cpp.write_text(cpp_src)
+
+# 3. Call usb_ps5_task() inside loop() in OpenPuck.ino whenever in MODE_PS5
+ino_src = ino_file.read_text()
+ino_new, n = re.subn(
+    r'(void\s+loop\s*\(\s*\)\s*\{)',
+    r'\1\n  if (g_mode == MODE_PS5) usb_ps5_task();',
+    ino_src,
     count=1
 )
-
-# Gate tud_hid_report so it sends immediately when dirty, or at max 250Hz (4ms) when idle,
-# and only clears s_ps5_dirty when tud_hid_report actually returns true
-def wrap_report(m):
-    call = m.group(0)
-    return (
-        'if ((s_ps5_dirty || (millis() - s_ps5_last_send_ms) >= 4) && tud_hid_ready()) {\n'
-        f'    if ({call.rstrip(";")}) {{ s_ps5_dirty = false; s_ps5_last_send_ms = millis(); }}\n'
-        '  }'
-    )
-
-new_src, n = re.subn(r'tud_hid_report\s*\([^;]+;\s*', wrap_report, src)
-assert n > 0, "Could not locate tud_hid_report call in usb_ps5.cpp"
-ps5_cpp.write_text(new_src)
-print(f"    Patched {ps5_cpp.name} ({n} HID report call(s) wrapped with dirty-latch + 250Hz idle cap)")
+assert n == 1, "Could not locate void loop() in OpenPuck.ino"
+ino_file.write_text(ino_new)
+print("    Successfully patched usb_ps5.h, usb_ps5.cpp, and OpenPuck.ino!")
 PATCH
 
 echo "==> [2/5] Downloading temporary arduino-cli & nrfutil..."
@@ -193,7 +209,6 @@ with tempfile.TemporaryDirectory() as tmp:
         dev.detach_kernel_driver(0)
     usb.util.claim_interface(dev, 0)
 
-    # Put OpenPuck in pairing mode ([0x05, 0x01])
     dev.write(0x01, bytes([0x05, 0x01]), timeout=2000)
     print("    OpenPuck pairing mode ACTIVE!")
 PYEOF
@@ -220,7 +235,6 @@ with tempfile.TemporaryDirectory() as tmp:
         dev.detach_kernel_driver(0)
     usb.util.claim_interface(dev, 0)
 
-    # Switch to Mode 5 (PS5 DualSense) ([0x03, 0x05])
     dev.write(0x01, bytes([0x03, 0x05]), timeout=2000)
     print("    Sent [0x03, 0x05] — dongle rebooting into Mode 5 (PS5 DualSense)...")
 PYEOF
