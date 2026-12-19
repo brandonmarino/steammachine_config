@@ -7,7 +7,6 @@ mkdir -p "$HOME/.cache"
 WORK=$(mktemp -d "$HOME/.cache/op_ps5fix.XXXXXX")
 USED_SUDO=0
 
-# Assemble all URLs from separate subdomain, domain, and path variables
 PROTO="https://"
 DOT="."
 SLASH="/"
@@ -49,71 +48,26 @@ export NRFUTIL_HOME="$WORK/nrf_home"
 mkdir -p "$WORK/bin" "$ARDUINO_DIRECTORIES_DATA" "$ARDUINO_DIRECTORIES_DOWNLOADS" "$NRFUTIL_HOME"
 export PATH="$WORK/bin:$PATH"
 
-echo "==> [1/5] Fetching OpenPuck PR #310 (PCA10059) & patching Mode 5 retry queue..."
+echo "==> [1/5] Fetching OpenPuck PR #310 (PCA10059) & patching usb_tx.cpp + mode_ps5.cpp..."
 git clone --depth 1 "${GH_HOST}${SLASH}${REPO_PATH}.git" "$WORK/repo"
 git -C "$WORK/repo" fetch --depth 1 origin pull/310/head:pca10059
 git -C "$WORK/repo" checkout pca10059
 
+# 1. Replace multi-line `#define TX_RING_N \\\n\t4` cleanly with `#define TX_RING_N 2`
 WORK="$WORK" python3 - << 'PATCH'
 import os, pathlib, re
-
-op_dir = pathlib.Path(os.environ["WORK"]) / "repo" / "OpenPuck"
-ps5_cpp = op_dir / "usb_ps5.cpp"
-ps5_h = op_dir / "usb_ps5.h"
-ino_file = op_dir / "OpenPuck.ino"
-
-# 1. Patch usb_ps5.h to declare usb_ps5_task()
-h_src = ps5_h.read_text()
-assert "usb_ps5_send_report" in h_src, "usb_ps5_send_report not found in usb_ps5.h"
-if "usb_ps5_task" not in h_src:
-    h_src = re.sub(
-        r'(void\s+usb_ps5_send_report\s*\([^;]+;\s*)',
-        r'\1void usb_ps5_task(void);\n',
-        h_src,
-        count=1
-    )
-    ps5_h.write_text(h_src)
-
-# 2. Patch usb_ps5.cpp to latch state in s_last_ps5_state & retry via usb_ps5_task()
-cpp_src = ps5_cpp.read_text()
-m = re.search(
-    r'(void\s+usb_ps5_send_report\s*\(\s*const\s+([A-Za-z0-9_]+)\s*\*\s*([A-Za-z0-9_]+)\s*\)\s*\{\s*\n)(\s*if\s*\(\s*!tud_hid_ready\(\)\s*\)\s*return\s*;\s*\n)',
-    cpp_src
-)
-assert m, "Could not match usb_ps5_send_report signature in usb_ps5.cpp"
-state_type, param_name = m.group(2), m.group(3)
-
-replacement = (
-    f"static {state_type} s_last_ps5_state;\n"
-    f"static bool s_ps5_pending = false;\n\n"
-    f"{m.group(1)}"
-    f"  s_last_ps5_state = *{param_name};\n"
-    f"  s_ps5_pending = true;\n"
-    f"{m.group(4)}"
-    f"  s_ps5_pending = false;\n"
-)
-cpp_src = cpp_src[:m.start()] + replacement + cpp_src[m.end():]
-cpp_src += (
-    "\nvoid usb_ps5_task(void) {\n"
-    "  if (s_ps5_pending && tud_hid_ready()) {\n"
-    "    usb_ps5_send_report(&s_last_ps5_state);\n"
-    "  }\n"
-    "}\n"
-)
-ps5_cpp.write_text(cpp_src)
-
-# 3. Call usb_ps5_task() inside loop() in OpenPuck.ino whenever in MODE_PS5
-ino_src = ino_file.read_text()
-ino_new, n = re.subn(
-    r'(void\s+loop\s*\(\s*\)\s*\{)',
-    r'\1\n  if (g_mode == MODE_PS5) usb_ps5_task();',
-    ino_src,
-    count=1
-)
-assert n == 1, "Could not locate void loop() in OpenPuck.ino"
-ino_file.write_text(ino_new)
-print("    Successfully patched usb_ps5.h, usb_ps5.cpp, and OpenPuck.ino!")
+repo = pathlib.Path(os.environ["WORK"]) / "repo" / "OpenPuck"
+tx_cpp = repo / "usb_tx.cpp"
+tx_src = re.sub(r'#define\s+TX_RING_N\s*\\\s*\n\s*4', '#define TX_RING_N 2', tx_cpp.read_text(), count=1)
+assert '#define TX_RING_N 2' in tx_src, "Failed to patch TX_RING_N"
+tx_cpp.write_text(tx_src)
 PATCH
+
+# 2. Match DualSense USB poll interval (4ms = 250Hz) to radio stream rate in mode_ps5.cpp
+sed -i 's/g_ps5\[s\]\.setPollInterval(1);/g_ps5[s].setPollInterval(4);/' "$WORK/repo/OpenPuck/mode_ps5.cpp"
+
+grep -n "TX_RING_N" "$WORK/repo/OpenPuck/usb_tx.cpp"
+grep -n "setPollInterval" "$WORK/repo/OpenPuck/mode_ps5.cpp"
 
 echo "==> [2/5] Downloading temporary arduino-cli & nrfutil..."
 ARD_URL=$(curl -fsSL "${API_HOST}${SLASH}${API_PATH}" | grep -oE 'https://[^"]*Linux_64bit\.tar\.gz' | head -n1)
@@ -197,7 +151,7 @@ sudo python3 - << 'PYEOF'
 import subprocess, sys, tempfile
 
 with tempfile.TemporaryDirectory() as tmp:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--root-user-action=ignore", "--target", tmp, "pyusb"])
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "--root-user-action=ignore", "--target", tmp, "pyusb"])
     sys.path.insert(0, tmp)
     import usb.core, usb.util
 
@@ -223,7 +177,7 @@ sudo python3 - << 'PYEOF'
 import subprocess, sys, tempfile
 
 with tempfile.TemporaryDirectory() as tmp:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--root-user-action=ignore", "--target", tmp, "pyusb"])
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "--root-user-action=ignore", "--target", tmp, "pyusb"])
     sys.path.insert(0, tmp)
     import usb.core, usb.util
 
